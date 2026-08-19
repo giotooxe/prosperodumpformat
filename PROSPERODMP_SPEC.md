@@ -1833,14 +1833,34 @@ header, else GPU state — rather than printing everything.
 
 | offset | size | type | field |
 |--------|------|------|-------|
+| +0x08 | 4 | u32 | **the offending PM4 packet header** (added below) |
 | +0x0c | 4 | u32 | `pid` |
 | +0x10 | 1 | u8 | ring kind: 0 = fixed-function (name from +0x11), 1 or 2 = compute pipe, else unknown |
 | +0x11 | 1 | u8 | when kind 0: non-zero = HP3D, zero = GFX; when 1/2: compute pipe index |
 | +0x12 | 1 | u8 | process kind: 1 = game process, else system process |
+| +0x14 | 4 | u32 | **the offending register offset** (added below) |
 | +0x18 | 8 | u64 | timestamp |
 
 Note this is a *single* section: the "per-submission vmid/pid/ring/timestamp" data and the
 "Bad command header information" heading come from the same record.
+
+**`+0x08` and `+0x14` added from a 10th dump set** — a fourth title, fw 4.03, dying of
+`GPU_FAULT_BAD_COMMAND_ASYNC` (`0xa0d0c006`), captured 7 times. Both are pinned by the
+console's own klog line, which prints them in the same order:
+
+```
+# GPU Bad packet error:Privilege reg. vmid: game process, opcode:0xc0004200 0 0 0x2bff
+```
+
+`+0x08` reads `0xc0004200`, matching `opcode:` exactly; `+0x14` reads `0x00002bff`, matching
+the trailing value. In the same dumps `+0x10/+0x11/+0x12` read `00 00 01` — ring kind 0, GFX,
+game process — which is the rest of that klog line, so the existing rows are independently
+reconfirmed.
+
+`+0x18` being a **timestamp is confirmed, not assumed**: across the 7 captures every other
+field is byte-identical while `+0x18` takes uniformly distributed values (`0x19d8933c`,
+`0x6974fec6`, `0x153c49fa`, `0x6233da57`, `0xa5d8caa2`, `0x0739d22a`, …) with `+0x1c` a small
+high half. An address would cluster; a free-running clock does exactly this.
 
 ##### GPU-state record (`body + slot[0x13] + 8`)
 
@@ -1855,9 +1875,42 @@ Note this is a *single* section: the "per-submission vmid/pid/ring/timestamp" da
 Shader-busy bits: 0 = LS, 1 = HS, 2 = ES, 3 = GS, 4 = VS, 5 = PS, 9 = CSG, 10–17 = CS0–CS7.
 The mask `0x3FE3F` is exactly bits 0–5 plus bits 9–17, which confirms the assignment.
 
-**"Last 8 commands" was not found.** The SDK 4.00 parser's strings mention a command history,
-but the SDK 10.00 formatter exposes only the two single opcode bytes above — no count, no loop,
-no array. If a history exists in the block, this binary does not surface it.
+**"Last 8 commands" was not found *by the SDK 10.00 formatter*.** It exposes only the two
+single opcode bytes above — no count, no loop, no array. That remains true of the binary.
+
+##### FOUND IN THE DUMPS: the command history lives in `slot[0x0b]`
+
+The history the SDK 4.00 strings advertise **is present in the block**; the 10.00 formatter
+simply never prints it. Located by walking `slot[0x0b]`'s section (`body + 0x630`, length
+`0x510`, in the 10th dump set) rather than by decompiling a parser.
+
+The section is a container of sub-records, each introduced by a 32-bit tag followed by
+`0x00000020`. Two of them are **runs of 24 consecutive PM4 type-3 headers**:
+
+| at | run |
+|----|-----|
+| section +0x2c0 | `c01e7600 c0016400 c0016300 c0005300 c0019f00 c0065800 c0000c00 c0005200 c0004200 …` |
+| section +0x3e0 | `c0004200 c0001700 c0017904 c0064900 c0064900 c0064900 c0023f00 c0001700 c0000e00 …` |
+
+**Headers only — the operands are not retained.** Each entry is exactly one dword and they sit
+back to back, while the count fields say the real packets are wider (`c0017904` is opcode
+`0x79` with count 1, `c0064900` is opcode `0x49` with count 6). So the ring records *what* the
+CP executed, never the payload. This is why §4.13's PM4 walk over the body finds a longest
+self-consistent chain of 0 packets and yet the block genuinely does carry PM4 data: it is a
+header ring, not a stream, and it is nested inside a section rather than laid flat.
+
+Practical consequence, worth stating plainly for anyone hoping to recover a draw call: **a
+`.prosperodmp` does not contain the command buffer.** Confirmed independently by scanning all
+248 captured `PT_LOAD` windows (1.2 MB) of one dump plus `GPU_INFO`, `GPU_INFO2`, `GPU_INFO3`
+and `GPU_META_INFO` for any well-formed PM4 run of ≥8 packets: zero hits anywhere. The DCB
+lives in GPU-visible memory the mini-dump does not take, so register *values* and packet
+operands can only come off a live console.
+
+The same section also holds **lists of captured register offsets**, stored twice in
+succession, e.g. `c000–c003`, `c069–c06e`, repeated `21a1`/`21a2`/`21a4`, `c0c6–c0d1`,
+`21f7`, then a `2c07–2e15` block and `30ee`/`30f1`. In the fault above, the offending register
+`0x2bff` is **absent** from those lists, which begin at `0x2c07` — it sits immediately below
+the captured range.
 
 #### Corroboration from the PS5 SDK
 
