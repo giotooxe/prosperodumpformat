@@ -1764,11 +1764,77 @@ parser's entry point takes a pointer to the version word and a size of exactly t
 
 | offset in body | size | type | field | evidence |
 |----------------|------|------|-------|----------|
-| +0x00 | 4 | u32 | `version` | parser rejects unless `0x100 <= v <= 0xFFFFFF`; measured `0x10f` / `0x111` / `0x11c` |
-| +0x04 | 4 | u32 | UNKNOWN | measured 0; **never read** by the parser |
-| +0x08 | 4 | u32 | UNKNOWN | measured `0xc91f0`; **never read** |
-| +0x0c | 4 | u32 | UNKNOWN | measured `0xfe`; **never read** |
+| +0x00 | 4 | u32 | `version` | parser rejects unless `0x100 <= v <= 0xFFFFFF`; measured `0x10f` / `0x111` / `0x11c`. Also the **validity flag** for `gpudump.elf`, which refuses the block when this is 0 |
+| +0x04 | 4 | u32 | UNKNOWN | measured 0; **never read** by the parser. Constant 0 across 5 further 4.03 dumps |
+| +0x08 | 4 | u32 | UNKNOWN | measured `0xc91f0` (`0xc9150` on 4.03); **never read** by the parser, constant per firmware |
+| **+0x0c** | 4 | u32 | **`reason_code`** — the GPU crash cause | **identified 2026-08-19**, see below. NOT unknown: read by `gpudump.elf` and gated against a 9-value accepted set |
 | **+4·i** | 4 | u32 | `slot[i]` — body-relative offset of section *i* | indexed by fixed compile-time IDs, never iterated |
+
+##### `+0x0c` is `reason_code`, not an unknown
+
+This field was previously recorded as "UNKNOWN, measured `0xfe`, never read". It is read —
+just not by the Windows DLL. The firmware's own `/system/sys/gpudump.elf` (4.03) reads it at
+exactly this offset and uses it to decide whether a crash is a GPU crash at all:
+
+```c
+uint32_t reason = *(uint32_t *)(body + 0x0c);       /* FUN_0000a7c0 */
+if (!(reason - 0xa0d0c004 < 0xf && (0x631f >> (reason - 0xa0d0c004)) & 1)) {
+    printf("This is NOT Gpu crash. reason_code:0x%08x,0x%08x", reason, second);
+    return 0x8000000c;                               /* no .prosperogpudmp is written */
+}
+```
+
+The bitmask `0x631f` over base `0xa0d0c004` yields the **accepted set**:
+
+`0xa0d0c004`, `0xa0d0c005`, `0xa0d0c006`, `0xa0d0c007`, `0xa0d0c008`,
+`0xa0d0c00c`, `0xa0d0c00d`, `0xa0d0c011`, `0xa0d0c012`
+
+Confirmed against five 4.03 dumps of one title: the field holds `0xa0d0c006`
+(`GPU_FAULT_BAD_COMMAND_ASYNC`) in the four that died of a GPU fault and `0x000000fe` in the
+one that did not — while `+0x00`, `+0x04`, `+0x08` and `+0x10` stayed byte-identical across
+all five. **It is the only word in the first 0x14 bytes that varies with crash cause**, which
+is what identifies it. The spec's earlier `0xfe` reading was simply the non-GPU-crash value:
+the original 9-dump corpus contained no GPU fault.
+
+This also **independently corroborates that the body starts at `+0x20`**, not `+0x24`. The
+`+0x24` reading is tempting because `coredump.elf`'s writer (`0x1e560` on 4.03) emits the note
+as one 0x38-byte write (0x18 ELF note prologue + 0x20 header), then a separate 4-byte write,
+then the payload — which reads as "0x20 header, 4-byte field, body". But under a `+0x24` body
+the varying word would land at body`+0x08` and `gpudump`'s `reason_code` read at body`+0x0c`
+would pick up a constant `0x68`, which is not in the accepted set and would make the firmware
+reject every GPU crash. Two independent consumers agreeing on `+0x20` outweighs the writer's
+apparent split; the 4-byte write is the `version` word itself.
+
+##### Where the block comes from, and its sibling file
+
+`GPU_INFO`'s body is a verbatim copy of a **live 1 MiB area in the crashed process**, exposed
+by name through `sceDebugGetProcessPropertyForCoredump(pid, "Sce.Debug:Gnm", &addr, &size)`
+(NID `KC23EegtMiY`). `gpudump.elf` demands `size == 0x100000` exactly and logs
+`Error. GpuInfoSizeInvalid:%ld` otherwise — which is why the block's `n_descsz` is fixed at
+`0x100024` rather than varying with content. A second area, `Sce.Debug:Gn2`, is queried the
+same way and is the likely source of `GPU_INFO2`.
+
+That also explains §4.13's "mostly empty" finding: these are **pre-allocated debug areas**
+sized for the worst case, copied whole regardless of how much the driver filled in.
+
+`/system/sys/gpudump.elf` is a **separate producer from `coredump.elf`**, EXEC'd by the kernel
+immediately after the coredump completes, and it writes a different artifact with a different
+extension — **`.prosperogpudmp` / `.sprosperogpudmp`** (`"Saved .prosperogpudmp."`), not the
+`.prosperogpuextdmp` that `coredump.elf`'s format strings name. Anything filtering crash-folder
+files by suffix needs both. It is produced only when every one of these holds:
+
+| gate | failure |
+|---|---|
+| `sceKernelIsCEX()` non-zero, **or** `sceRegMgrGetInt(0x6e090000)` == 1 | returns `0x8000000a` **silently** — no message at all |
+| `sceDebugInitForCoredump()`, `libmdbg_syscore` loads | `0x80000002` |
+| the `Sce.Debug:Gnm` area resolves, is 0x100000 bytes, and reads back | `0x80000003` |
+| body `+0x00` (`version`) non-zero | `0x80000003`, `"There is no GpuInfo."` |
+| body `+0x0c` (`reason_code`) in the accepted set | `0x8000000c`, silent to the caller |
+| target is not a system process | `0x8000000b`, `"System process is unsupported."` |
+
+All of its diagnostics go to **`printf`**, i.e. stdout — *not* klog, so a failing `gpudump.elf`
+appears in klog only as `gpudump.elf calls exit() exit_value=ffffffff`. That `0xffffffff`
+carries no information: `main` collapses every internal code with `ret = -(err != 0)`.
 
 > **CORRECTED — the slot table starts at body+0, not body+0x10.** The parser
 > holds the body as a `uint *` and indexes it *directly*: `param_1[6]` is the u32 at byte
