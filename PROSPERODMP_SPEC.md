@@ -1745,6 +1745,23 @@ Cross-dump comparison per 4 KiB page (identical across all 9 dumps vs varying):
 No page is identical-and-non-zero in any block, so none of this is a static table of reset
 values — what content exists is genuine per-capture state.
 
+> **RETRACTED 2026-08-20 — the `GPU_INFO3` = register-shadow identification below is WRONG,
+> and the method that produced it is unsafe.** It rested only on `0x32000` matching the two
+> `0x19000` shadow buffers. Content refutes it: `GPU_INFO3` is byte-identical and **all-zero
+> across five dumps** of one title, while `memtrace` sampling of the actual shadow buffers
+> shows **11 of 64 bytes changing** — on a backported title *and* on a stock, non-backported
+> one. The shadow is live on both; this block is not it.
+>
+> Two lessons, both paid for: **matching a block to a region by size alone is a coincidence
+> detector, not an identification** — and **a single sample of a sparse region cannot
+> distinguish live from dead.** A working title's shadow reads mostly-zero at any one instant,
+> which is exactly how "this block is empty, therefore the region is empty" survived several
+> rounds of checking.
+>
+> `GPU_INFO2` = `SceAgcDdid` rests on the same size-match evidence and must be treated as
+> **unconfirmed**, even though the klog `gc: ddid:` line independently agrees it is empty.
+> The sizes below are measured and correct; the region *names* attached to them are not.
+
 #### What `GPU_INFO2` and `GPU_INFO3` actually are, from a live memory map
 
 Their fixed sizes match named GPU regions **exactly**, taken from `ps5dbg maps` on a live
