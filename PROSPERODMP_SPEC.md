@@ -1961,6 +1961,35 @@ that is never read, a **populated flag** at `+0x04`, and the record proper from 
 The formatter picks *one* diagnostic in priority order — protection fault, else bad command
 header, else GPU state — rather than printing everything.
 
+> **That priority is a PRESENTATION choice, not a statement about which records are
+> populated — measured 2026-08-27.** On a 4.03 `GPU_FAULT_BAD_COMMAND_ASYNC` dump
+> (`PPSA08666_1787728516`), the bad-command record wins the priority, and the GPU-state
+> record at `slot[0x13]` is *simultaneously populated* with useful content:
+>
+> ```
+> me_last_command  = 0x76  SET_SH_REG
+> pfp_last_command = 0x42  PFP_SYNC_ME
+> busy_raw         = 0xe5e10028   (busy; PS busy on both game and system)
+> ```
+>
+> A reimplementation that copies the `else` chain therefore **discards the two bytes that
+> matter most on precisely the fault where they matter most**: on a bad-command header, the
+> CP's last *accepted* opcode is what brackets the packet that was rejected. Read all three
+> records whenever their populated flag is set, and let the priority decide only which one
+> to headline.
+>
+> Two further notes from the same measurement:
+>
+> - Sony gates the ME/PFP reads behind "GPU is busy". The bytes are latched regardless, and
+>   an idle GPU that has just rejected a command still holds the rejected stream's last
+>   opcode. Read them unconditionally, but label them as *last seen*, since on a genuinely
+>   idle GPU they may be stale.
+> - The bad-command record is longer than the five fields the vendor parser prints. The tail
+>   from `+0x20` is non-zero in real captures — measured
+>   `34000000 01000000 …(zeros)… 20000000 01000000` — and is currently undecoded. Emit it raw
+>   rather than dropping it, so the block is not mistaken for exhausted when it is only
+>   unread.
+
 ##### Protection-fault record (`body + slot[6] + 8`) — the GPU page fault
 
 | offset | size | type | field |
