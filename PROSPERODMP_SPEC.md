@@ -1745,6 +1745,83 @@ Cross-dump comparison per 4 KiB page (identical across all 9 dumps vs varying):
 No page is identical-and-non-zero in any block, so none of this is a static table of reset
 values — what content exists is genuine per-capture state.
 
+> **RETRACTED 2026-08-20 — the `GPU_INFO3` = register-shadow identification below is WRONG,
+> and the method that produced it is unsafe.** It rested only on `0x32000` matching the two
+> `0x19000` shadow buffers. Content refutes it: `GPU_INFO3` is byte-identical and **all-zero
+> across five dumps** of one title, while `memtrace` sampling of the actual shadow buffers
+> shows **11 of 64 bytes changing** — on a backported title *and* on a stock, non-backported
+> one. The shadow is live on both; this block is not it.
+>
+> Two lessons, both paid for: **matching a block to a region by size alone is a coincidence
+> detector, not an identification** — and **a single sample of a sparse region cannot
+> distinguish live from dead.** A working title's shadow reads mostly-zero at any one instant,
+> which is exactly how "this block is empty, therefore the region is empty" survived several
+> rounds of checking.
+>
+> `GPU_INFO2` = `SceAgcDdid` rests on the same size-match evidence and must be treated as
+> **unconfirmed**, even though the klog `gc: ddid:` line independently agrees it is empty.
+> The sizes below are measured and correct; the region *names* attached to them are not.
+
+#### What `GPU_INFO2` and `GPU_INFO3` actually are, from a live memory map
+
+Their fixed sizes match named GPU regions **exactly**, taken from `ps5dbg maps` on a live
+4.03 title (FF7 Rebirth) while it was rendering:
+
+| block | body size | region | live extent |
+|-------|-----------|--------|-------------|
+| `GPU_INFO` | `0x100000` | `SceGnmDumpArea` | `0xfe0300000 – 0xfe0400000` |
+| `GPU_INFO2` | `0x0fc000` | `SceAgcDdid` | `0xf00008000 – 0xf00104000` |
+| `GPU_INFO3` | `0x032000` | the **register shadow** | 2 × `0x19000`, see below |
+
+All three match to the byte, which refines the earlier "`Sce.Debug:Gn2` is the likely source
+of `GPU_INFO2`" note: whatever name the query uses, the *region* is `SceAgcDdid`.
+
+`GPU_INFO2` being empty is corroborated by a second, independent source — the console's own
+klog prints the DDID queue state during a GPU reset, and all four queues read empty:
+
+```
+gc: ddid: (Q0:w0,r0,i0) (Q1:w0,r0,i0) (Q2:w0,r0,i0) (Q3:w0,r0,i0)
+```
+
+`GPU_INFO3`'s `0x32000` is not a region extent but a **declared content size**. The live
+`SceAgcRegShadowInfo` area (`0xf00140000`) holds a table of `0x28`-byte descriptors, two
+populated and the rest zero:
+
+```
+entry 0:  va = 0x0000000fe0008000   size = 0x19000   3bf 2000 2281 2400 2843 0
+entry 1:  va = 0x0000000fe0021000   size = 0x19000   3bf 2000 …
+```
+
+Entry 1's base is exactly entry 0 + `0x19000`, the mapped `SceAgcRegShadow` region is
+`0x34000` (two buffers plus padding), and 2 × `0x19000` = `0x32000` = `GPU_INFO3`'s body. The
+VA and size fields are solid; the trailing five u32s are **not decoded** — reading them as
+register ranges is a guess off one 64-byte sample.
+
+Measured on a 4.03 `GPU_FAULT_BAD_COMMAND_ASYNC` dump, `GPU_INFO3` holds **8 non-zero bytes in
+204,836** (header fields only), and live reads of `SceAgcRegShadow` / `SceAgcRegShadowCopy` at
++0, +0x1000, +0x10000 and +0x19000 are zero throughout *while the title is actively
+rendering*. The shadow buffers are allocated, described, and never populated.
+
+#### Mis-attribution trap: `0x2bff` is also an ordinary constant
+
+The bad-command record's "offending register offset" reads `0x00002bff` on this title. The
+same value occurs **eleven more times** in `GPU_INFO`, at `0x90520`–`0x92660`, and those are
+*not* faults: they sit at a fixed `0x1c0` stride inside eight byte-identical records
+
+```
+00000104 009a0080 00080008 01000100 05000500 09000900 09100910 04bc0000
+00002bff 00004040 00000001 00000001 00000001 00000008 …
+```
+
+i.e. a repeated hardware-configuration structure in which `0x2bff` is a constant field. Only
+the occurrence inside `body + slot[7] + 8` is the fault value. This is the same class of trap
+as the `GRBM_STATUS` one above: locate a value by its record, never by searching the block.
+
+It also weakens a tempting reading of the fault value itself. That `0x2bff` is a *register
+offset* — `0x2c00` (SH base) − 1, implying a `SET_SH_REG` with a `0xffff` offset field — is
+inferred from the klog wording `"Privilege reg."`, not from any decode. Finding the same value
+as a benign constant elsewhere in the block is a reason to confirm before building on it.
+
 **On PM4 packets — a corrected claim.** Walking the body as AMD PM4 packets (type-3 header
 `[31:30] = 3`, dword count in `[29:16]`) from every plausible start offset yields a longest
 self-consistent chain of **0 packets**. That rules out *the body being a flat PM4 stream*, and
@@ -1764,11 +1841,77 @@ parser's entry point takes a pointer to the version word and a size of exactly t
 
 | offset in body | size | type | field | evidence |
 |----------------|------|------|-------|----------|
-| +0x00 | 4 | u32 | `version` | parser rejects unless `0x100 <= v <= 0xFFFFFF`; measured `0x10f` / `0x111` / `0x11c` |
-| +0x04 | 4 | u32 | UNKNOWN | measured 0; **never read** by the parser |
-| +0x08 | 4 | u32 | UNKNOWN | measured `0xc91f0`; **never read** |
-| +0x0c | 4 | u32 | UNKNOWN | measured `0xfe`; **never read** |
+| +0x00 | 4 | u32 | `version` | parser rejects unless `0x100 <= v <= 0xFFFFFF`; measured `0x10f` / `0x111` / `0x11c`. Also the **validity flag** for `gpudump.elf`, which refuses the block when this is 0 |
+| +0x04 | 4 | u32 | UNKNOWN | measured 0; **never read** by the parser. Constant 0 across 5 further 4.03 dumps |
+| +0x08 | 4 | u32 | UNKNOWN | measured `0xc91f0` (`0xc9150` on 4.03); **never read** by the parser, constant per firmware |
+| **+0x0c** | 4 | u32 | **`reason_code`** — the GPU crash cause | **identified 2026-08-19**, see below. NOT unknown: read by `gpudump.elf` and gated against a 9-value accepted set |
 | **+4·i** | 4 | u32 | `slot[i]` — body-relative offset of section *i* | indexed by fixed compile-time IDs, never iterated |
+
+##### `+0x0c` is `reason_code`, not an unknown
+
+This field was previously recorded as "UNKNOWN, measured `0xfe`, never read". It is read —
+just not by the Windows DLL. The firmware's own `/system/sys/gpudump.elf` (4.03) reads it at
+exactly this offset and uses it to decide whether a crash is a GPU crash at all:
+
+```c
+uint32_t reason = *(uint32_t *)(body + 0x0c);       /* FUN_0000a7c0 */
+if (!(reason - 0xa0d0c004 < 0xf && (0x631f >> (reason - 0xa0d0c004)) & 1)) {
+    printf("This is NOT Gpu crash. reason_code:0x%08x,0x%08x", reason, second);
+    return 0x8000000c;                               /* no .prosperogpudmp is written */
+}
+```
+
+The bitmask `0x631f` over base `0xa0d0c004` yields the **accepted set**:
+
+`0xa0d0c004`, `0xa0d0c005`, `0xa0d0c006`, `0xa0d0c007`, `0xa0d0c008`,
+`0xa0d0c00c`, `0xa0d0c00d`, `0xa0d0c011`, `0xa0d0c012`
+
+Confirmed against five 4.03 dumps of one title: the field holds `0xa0d0c006`
+(`GPU_FAULT_BAD_COMMAND_ASYNC`) in the four that died of a GPU fault and `0x000000fe` in the
+one that did not — while `+0x00`, `+0x04`, `+0x08` and `+0x10` stayed byte-identical across
+all five. **It is the only word in the first 0x14 bytes that varies with crash cause**, which
+is what identifies it. The spec's earlier `0xfe` reading was simply the non-GPU-crash value:
+the original 9-dump corpus contained no GPU fault.
+
+This also **independently corroborates that the body starts at `+0x20`**, not `+0x24`. The
+`+0x24` reading is tempting because `coredump.elf`'s writer (`0x1e560` on 4.03) emits the note
+as one 0x38-byte write (0x18 ELF note prologue + 0x20 header), then a separate 4-byte write,
+then the payload — which reads as "0x20 header, 4-byte field, body". But under a `+0x24` body
+the varying word would land at body`+0x08` and `gpudump`'s `reason_code` read at body`+0x0c`
+would pick up a constant `0x68`, which is not in the accepted set and would make the firmware
+reject every GPU crash. Two independent consumers agreeing on `+0x20` outweighs the writer's
+apparent split; the 4-byte write is the `version` word itself.
+
+##### Where the block comes from, and its sibling file
+
+`GPU_INFO`'s body is a verbatim copy of a **live 1 MiB area in the crashed process**, exposed
+by name through `sceDebugGetProcessPropertyForCoredump(pid, "Sce.Debug:Gnm", &addr, &size)`
+(NID `KC23EegtMiY`). `gpudump.elf` demands `size == 0x100000` exactly and logs
+`Error. GpuInfoSizeInvalid:%ld` otherwise — which is why the block's `n_descsz` is fixed at
+`0x100024` rather than varying with content. A second area, `Sce.Debug:Gn2`, is queried the
+same way and is the likely source of `GPU_INFO2`.
+
+That also explains §4.13's "mostly empty" finding: these are **pre-allocated debug areas**
+sized for the worst case, copied whole regardless of how much the driver filled in.
+
+`/system/sys/gpudump.elf` is a **separate producer from `coredump.elf`**, EXEC'd by the kernel
+immediately after the coredump completes, and it writes a different artifact with a different
+extension — **`.prosperogpudmp` / `.sprosperogpudmp`** (`"Saved .prosperogpudmp."`), not the
+`.prosperogpuextdmp` that `coredump.elf`'s format strings name. Anything filtering crash-folder
+files by suffix needs both. It is produced only when every one of these holds:
+
+| gate | failure |
+|---|---|
+| `sceKernelIsCEX()` non-zero, **or** `sceRegMgrGetInt(0x6e090000)` == 1 | returns `0x8000000a` **silently** — no message at all |
+| `sceDebugInitForCoredump()`, `libmdbg_syscore` loads | `0x80000002` |
+| the `Sce.Debug:Gnm` area resolves, is 0x100000 bytes, and reads back | `0x80000003` |
+| body `+0x00` (`version`) non-zero | `0x80000003`, `"There is no GpuInfo."` |
+| body `+0x0c` (`reason_code`) in the accepted set | `0x8000000c`, silent to the caller |
+| target is not a system process | `0x8000000b`, `"System process is unsupported."` |
+
+All of its diagnostics go to **`printf`**, i.e. stdout — *not* klog, so a failing `gpudump.elf`
+appears in klog only as `gpudump.elf calls exit() exit_value=ffffffff`. That `0xffffffff`
+carries no information: `main` collapses every internal code with `ret = -(err != 0)`.
 
 > **CORRECTED — the slot table starts at body+0, not body+0x10.** The parser
 > holds the body as a `uint *` and indexes it *directly*: `param_1[6]` is the u32 at byte
@@ -1818,6 +1961,35 @@ that is never read, a **populated flag** at `+0x04`, and the record proper from 
 The formatter picks *one* diagnostic in priority order — protection fault, else bad command
 header, else GPU state — rather than printing everything.
 
+> **That priority is a PRESENTATION choice, not a statement about which records are
+> populated — measured 2026-08-27.** On a 4.03 `GPU_FAULT_BAD_COMMAND_ASYNC` dump
+> (`PPSA08666_1787728516`), the bad-command record wins the priority, and the GPU-state
+> record at `slot[0x13]` is *simultaneously populated* with useful content:
+>
+> ```
+> me_last_command  = 0x76  SET_SH_REG
+> pfp_last_command = 0x42  PFP_SYNC_ME
+> busy_raw         = 0xe5e10028   (busy; PS busy on both game and system)
+> ```
+>
+> A reimplementation that copies the `else` chain therefore **discards the two bytes that
+> matter most on precisely the fault where they matter most**: on a bad-command header, the
+> CP's last *accepted* opcode is what brackets the packet that was rejected. Read all three
+> records whenever their populated flag is set, and let the priority decide only which one
+> to headline.
+>
+> Two further notes from the same measurement:
+>
+> - Sony gates the ME/PFP reads behind "GPU is busy". The bytes are latched regardless, and
+>   an idle GPU that has just rejected a command still holds the rejected stream's last
+>   opcode. Read them unconditionally, but label them as *last seen*, since on a genuinely
+>   idle GPU they may be stale.
+> - The bad-command record is longer than the five fields the vendor parser prints. The tail
+>   from `+0x20` is non-zero in real captures — measured
+>   `34000000 01000000 …(zeros)… 20000000 01000000` — and is currently undecoded. Emit it raw
+>   rather than dropping it, so the block is not mistaken for exhausted when it is only
+>   unread.
+
 ##### Protection-fault record (`body + slot[6] + 8`) — the GPU page fault
 
 | offset | size | type | field |
@@ -1833,14 +2005,34 @@ header, else GPU state — rather than printing everything.
 
 | offset | size | type | field |
 |--------|------|------|-------|
+| +0x08 | 4 | u32 | **the offending PM4 packet header** (added below) |
 | +0x0c | 4 | u32 | `pid` |
 | +0x10 | 1 | u8 | ring kind: 0 = fixed-function (name from +0x11), 1 or 2 = compute pipe, else unknown |
 | +0x11 | 1 | u8 | when kind 0: non-zero = HP3D, zero = GFX; when 1/2: compute pipe index |
 | +0x12 | 1 | u8 | process kind: 1 = game process, else system process |
+| +0x14 | 4 | u32 | **the offending register offset** (added below) |
 | +0x18 | 8 | u64 | timestamp |
 
 Note this is a *single* section: the "per-submission vmid/pid/ring/timestamp" data and the
 "Bad command header information" heading come from the same record.
+
+**`+0x08` and `+0x14` added from a 10th dump set** — a fourth title, fw 4.03, dying of
+`GPU_FAULT_BAD_COMMAND_ASYNC` (`0xa0d0c006`), captured 7 times. Both are pinned by the
+console's own klog line, which prints them in the same order:
+
+```
+# GPU Bad packet error:Privilege reg. vmid: game process, opcode:0xc0004200 0 0 0x2bff
+```
+
+`+0x08` reads `0xc0004200`, matching `opcode:` exactly; `+0x14` reads `0x00002bff`, matching
+the trailing value. In the same dumps `+0x10/+0x11/+0x12` read `00 00 01` — ring kind 0, GFX,
+game process — which is the rest of that klog line, so the existing rows are independently
+reconfirmed.
+
+`+0x18` being a **timestamp is confirmed, not assumed**: across the 7 captures every other
+field is byte-identical while `+0x18` takes uniformly distributed values (`0x19d8933c`,
+`0x6974fec6`, `0x153c49fa`, `0x6233da57`, `0xa5d8caa2`, `0x0739d22a`, …) with `+0x1c` a small
+high half. An address would cluster; a free-running clock does exactly this.
 
 ##### GPU-state record (`body + slot[0x13] + 8`)
 
@@ -1855,11 +2047,167 @@ Note this is a *single* section: the "per-submission vmid/pid/ring/timestamp" da
 Shader-busy bits: 0 = LS, 1 = HS, 2 = ES, 3 = GS, 4 = VS, 5 = PS, 9 = CSG, 10–17 = CS0–CS7.
 The mask `0x3FE3F` is exactly bits 0–5 plus bits 9–17, which confirms the assignment.
 
-**"Last 8 commands" was not found.** The SDK 4.00 parser's strings mention a command history,
-but the SDK 10.00 formatter exposes only the two single opcode bytes above — no count, no loop,
-no array. If a history exists in the block, this binary does not surface it.
+**"Last 8 commands" was not found *by the SDK 10.00 formatter*.** It exposes only the two
+single opcode bytes above — no count, no loop, no array. That remains true of the binary.
 
-#### Corroboration from the PS5 SDK
+##### FOUND IN THE DUMPS: the command history lives in `slot[0x0b]`
+
+The history the SDK 4.00 strings advertise **is present in the block**; the 10.00 formatter
+simply never prints it. Located by walking `slot[0x0b]`'s section (`body + 0x630`, length
+`0x510`, in the 10th dump set) rather than by decompiling a parser.
+
+The section is a container of sub-records, each introduced by a 32-bit tag followed by
+`0x00000020`. Two of them are **runs of 24 consecutive PM4 type-3 headers**:
+
+| at | run |
+|----|-----|
+| section +0x2c0 | `c01e7600 c0016400 c0016300 c0005300 c0019f00 c0065800 c0000c00 c0005200 c0004200 …` |
+| section +0x3e0 | `c0004200 c0001700 c0017904 c0064900 c0064900 c0064900 c0023f00 c0001700 c0000e00 …` |
+
+**Headers only — the operands are not retained.** Each entry is exactly one dword and they sit
+back to back, while the count fields say the real packets are wider (`c0017904` is opcode
+`0x79` with count 1, `c0064900` is opcode `0x49` with count 6). So the ring records *what* the
+CP executed, never the payload. This is why §4.13's PM4 walk over the body finds a longest
+self-consistent chain of 0 packets and yet the block genuinely does carry PM4 data: it is a
+header ring, not a stream, and it is nested inside a section rather than laid flat.
+
+Practical consequence, worth stating plainly for anyone hoping to recover a draw call: **a
+`.prosperodmp` does not contain the command buffer.** Confirmed independently by scanning all
+248 captured `PT_LOAD` windows (1.2 MB) of one dump plus `GPU_INFO`, `GPU_INFO2`, `GPU_INFO3`
+and `GPU_META_INFO` for any well-formed PM4 run of ≥8 packets: zero hits anywhere. The DCB
+lives in GPU-visible memory the mini-dump does not take, so register *values* and packet
+operands can only come off a live console.
+
+The same section also holds **lists of captured register offsets**, stored twice in
+succession, e.g. `c000–c003`, `c069–c06e`, repeated `21a1`/`21a2`/`21a4`, `c0c6–c0d1`,
+`21f7`, then a `2c07–2e15` block and `30ee`/`30f1`. In the fault above, the offending register
+`0x2bff` is **absent** from those lists, which begin at `0x2c07` — it sits immediately below
+the captured range.
+
+The list's own **count is in the section header**: `section+0x0c` = `0x90` = 144 = the 72
+offsets stored twice, which is what "stored twice in succession" measures to. The 72 decode as
+`c000–c003` (4), `c069–c06e` (6), `21a1`×8, `21a2`×8, `21a4`×8, `c0c6–c0d1` (12), `21f7`,
+fourteen SH, seven SH, `c0d6 c0d5`, `30f1 30ee`. The SH entries are **six stages at a `0x40`
+stride**, each contributing `x7/x8/x9`: `2c07/08/09`, `2c47/48/49`, `2c87/88/89`,
+`2cc7/c8/c9`, `2d07/08/09`, `2d47/48/49`, plus `2e0c/0d/15`.
+
+**The register list is a static driver table, not per-title.** Compared byte-for-byte between
+a title dying of `GPU_FAULT_BAD_COMMAND_ASYNC` and an unrelated title that runs normally
+(different engine, different publisher, same firmware): same count `0x90`, same 72 offsets,
+same 21 SH registers. It therefore cannot be used to infer which register ranges a title
+drives. The second title also shows `reason_code = 0x000000fe` with `slot[7]` unpopulated,
+independently confirming the non-GPU-crash reading of both fields.
+
+#### The full slot map of a populated 4.03 GPU-fault dump
+
+Measured, with `section+0x08` = the section's own size and `section+0x0c` = the populated
+flag (i.e. the parser's `record+4`, since `record = body + slot[i] + 8`):
+
+| slot | offset | size | flag | content |
+|------|--------|------|------|---------|
+| `0x04` | `0x000068` | `0x08` | — | secondary offset table (`0xa8198, 0xc81b0, 0xc90b8, 0xc8238`) |
+| `0x06` | `0x000070` | `0x38` | 0 | protection-fault record — **unpopulated on a bad-command fault** |
+| `0x07` | `0x0000a8` | `0x20` | **1** | bad-command record (opcode / vmid / register) |
+| `0x08` | `0x0000c8` | `0x34` | 1 | |
+| `0x09` | `0x000100` | `0x20` | 1 | |
+| `0x0a` | `0x000120` | `0x510` | 0x71 | |
+| `0x0b` | `0x000630` | `0x510` | 0x90 | CP command history + register lists |
+| `0x0c`/`0x0d` | `0xb40`/`0x1050` | `0x510` | 0x6c | |
+| `0x0e` | `0x001560` | `0x8010` | `0x2000` | **the driver ring — a real PM4 stream WITH operands**, see below |
+| `0x0f` | `0x009570` | `0x410` | 0x100 | |
+| `0x10` | `0x009980` | `0x10` | 0 | |
+| `0x11` | `0x009990` | `0x5dce8` | 0 | **per-wavefront enumeration** — see below |
+| `0x12` | `0x067678` | `0x40` | 0x13fb | |
+| `0x13` | `0x0676b8` | `0x510` | 0 | GPU-state record — **unpopulated here** |
+| `0x14` | `0x067bc8` | `0x20008` | 0 | 3.25% filled; head `c0310800` (PM4 type-3, opcode `0x08`, 50 dw) |
+| `0x15` | `0x087bd0` | `0x110` | 0x1f | |
+| `0x16` | `0x0c82a8` | **`0`** | 0 | **empty slot** — do not infer a size from the gap to the next offset |
+| `0x17` | `0x087ce0` | `0x44c` | 0 | |
+| `0x18` | `0x08812c` | `0x20050` | **1** | register/constant state — see below |
+| `0x19` | `0x0a8180` | `0x18` | 0 | |
+
+Slot values are **not** in ascending offset order (`0x16` precedes `0x17`/`0x18` numerically
+but sits far later in the body), so a section's extent must be read from its own size field,
+never from the delta to the next slot value. That mistake makes `slot[0x16]` look like a
+`0x37d5c` block when it is empty.
+
+##### `slot[0x11]` — the per-wavefront enumeration, and how to tell a failed capture
+
+`0x5dce8` bytes of **length-prefixed records**: `+0x00` is the record's own length (`0xf0`),
+so the region walks as a chain rather than a fixed array. Structure measured on a 4.03 dump:
+
+- **1440 records**, in **18 contiguous groups of 80** at stride `0xf0`
+- `+0x20` = `0x0f000000 | slot`, with exactly **20 distinct values × 72 occurrences each**
+- `+0x40` = a flat index with **1440 distinct values**, `0 … 1439`
+
+That is the PS5 GPU's wave-slot geometry exactly: **18 WGPs × 4 SIMD32 × 20 wave slots**
+(36 CUs as 18 WGPs). All group gaps are ~8 bytes except one large gap between groups 8 and 9,
+which is the shader-engine boundary — 9 WGPs per SE.
+
+**Every record is a placeholder.** 44–49 non-zero bytes each, `+0x2c` = `0x11`, `+0x54` =
+`0xa00`, `+0x64/68/6c` constant across all 1440, and `+0x58/+0x5c` = `ffffffff`. No wave
+carries state. This is the recorded *failure* of the capture, and the klog says why:
+
+```
+dbggc_wfdebug_trapmemarea_query_num_wavefronts_in_trap_handler: trapmemarea not available
+gbase_get_wave_info(): WARNING: Timed out while waiting for all wavefronts to exit trap handler
+```
+
+So a fully-enumerated-but-empty `slot[0x11]` means the wave capture timed out, **not** that no
+waves were running. Treat it as evidence about the debugger, not about the shader.
+
+##### `slot[0x0e]` — the driver ring, a PM4 stream WITH operands
+
+**This qualifies the "no command buffer" finding above.** `slot[0x0e]` is `0x10` bytes of
+header followed by exactly `0x2000` = 8192 dwords (`0x8010 − 0x10 = 0x8000`), and from entry
+index 5 it walks as a **valid PM4 type-3 chain of 1104 packets** — headers *and* operands,
+each header's count field landing exactly on the next header.
+
+The earlier "zero well-formed PM4 runs anywhere" scan missed it for two reasons: the stream
+starts at a non-zero entry index behind a small header, and the original 9-dump corpus had
+`GPU_INFO` at 2.5–5.9% fill versus 11.7% here.
+
+Its opcode census is **title-independent**, which is what identifies it:
+
+| dump | packets | opcodes |
+|------|---------|---------|
+| Title A, `GPU_FAULT_BAD_COMMAND_ASYNC` | 1104 | `0x10`×74 `0x22`×147 `0x28`×74 `0x37`×148 `0x3f`×221 `0x49`×146 `0x8b`×73 `0x90`×147 `0x93`×74 |
+| Title B, no GPU fault, different engine | 1096 | `0x10`×74 `0x22`×146 `0x28`×73 `0x37`×146 `0x3f`×219 `0x49`×146 `0x8b`×73 `0x90`×146 `0x93`×73 |
+
+Same nine opcodes, counts within 1%, dominated by `0x3f` `INDIRECT_BUFFER`. That is a **ring
+buffer** — preamble, chain out to the title's IBs, postamble — not per-frame work.
+
+**Consequence for fault analysis, and it is a hard limit.** None of the opcodes in the CP
+command history (`slot[0x0b]`: `76 64 63 53 9f 58 0c 52`, `42 2f 64 76 64 63 9f 58`) appear in
+this stream. The CP was executing inside an IB the ring chained to, and that IB is not
+captured. So the two PM4 sources in a dump are complementary and both incomplete:
+
+| source | operands | contains the faulting opcode |
+|--------|----------|------------------------------|
+| klog / `slot[0x0b]` history | **no** — headers only | yes |
+| `slot[0x0e]` ring | **yes** | no |
+
+A faulting packet's *operands* are therefore not recoverable from a `.prosperodmp` by any
+route. Confirming, for example, that a `SET_SH_REG` carried a `0xffff` offset field requires a
+live capture of the chained IB.
+
+Note also `slot[0x18]`'s header count `0x454` = 1108, four away from this stream's 1104
+packets — suggestive of a shared counter, **not verified**.
+
+##### `slot[0x18]` — genuine register/constant state
+
+One of only two slots with the populated flag set. `0x20050` bytes, ~23% filled, dense between
+`+0x13000` and `+0x18000`. It carries real graphics state rather than templates:
+
+- `0x3f800000` (float `1.0`) appears **512 times**
+- `+0x2060 … +0x20d4` alternates 8-byte pairs `(80000000, 40004000)`, then switches to
+  `(00000000, 3f800000)` at `+0x20d8`
+- `+0x13000` holds plausible pipeline values — `0.01`, `18.8516`, `0.96875`, and **`-960.0`**,
+  which is −(1920/2), the shape of a viewport offset for a 1920-wide target
+
+Header: `+0x1c` = `0x454`, then four values `0x2067, 0x3dbb, 0x3dfb, 0x4a2b`, all less than the
+section size and so plausibly sub-block offsets — **not decoded**, and the first is not
+4-aligned, so treat the reading as unconfirmed.
 
 The SDK 4.00 host tools ship **`prospero_gpuinfo_parserM.dll`** (1.5 MB) and
 `prospero-gpu-coreviewer.exe` — a dedicated parser for exactly this block. Diagnostic strings
